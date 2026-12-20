@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
@@ -35,31 +36,38 @@ fn compile_with_nvrtc(
     type FnDestroy = unsafe extern "C" fn(*mut NvrtcProgram) -> c_int;
 
     unsafe {
-        let dir_c = CString::new(nvrtc_dir.to_string_lossy().as_ref()).unwrap();
-        let _ = SetDllDirectoryA(dir_c.as_ptr());
-        let dll_c = CString::new(nvrtc_dll.to_string_lossy().as_ref()).unwrap();
-        let lib = LoadLibraryA(dll_c.as_ptr());
-        if lib.is_null() {
+        #[cfg(not(windows))]
+        {
+            let _ = (nvrtc_dir, nvrtc_dll);
             return false;
         }
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let p = GetProcAddress(lib, concat!($name, "\0").as_ptr() as *const c_char);
-                if p.is_null() {
-                    return false;
-                }
-                std::mem::transmute::<*mut c_void, $ty>(p)
-            }};
-        }
-        let create: FnCreate = sym!("nvrtcCreateProgram", FnCreate);
-        let compile: FnCompile = sym!("nvrtcCompileProgram", FnCompile);
-        let get_log_size: FnGetSize = sym!("nvrtcGetProgramLogSize", FnGetSize);
-        let get_log: FnGetBuf = sym!("nvrtcGetProgramLog", FnGetBuf);
-        let get_ptx_size: FnGetSize = sym!("nvrtcGetPTXSize", FnGetSize);
-        let get_ptx: FnGetBuf = sym!("nvrtcGetPTX", FnGetBuf);
-        let destroy: FnDestroy = sym!("nvrtcDestroyProgram", FnDestroy);
+        #[cfg(windows)]
+        {
+            let dir_c = CString::new(nvrtc_dir.to_string_lossy().as_ref()).unwrap();
+            let _ = SetDllDirectoryA(dir_c.as_ptr());
+            let dll_c = CString::new(nvrtc_dll.to_string_lossy().as_ref()).unwrap();
+            let lib = LoadLibraryA(dll_c.as_ptr());
+            if lib.is_null() {
+                return false;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = GetProcAddress(lib, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return false;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let create: FnCreate = sym!("nvrtcCreateProgram", FnCreate);
+            let compile: FnCompile = sym!("nvrtcCompileProgram", FnCompile);
+            let get_log_size: FnGetSize = sym!("nvrtcGetProgramLogSize", FnGetSize);
+            let get_log: FnGetBuf = sym!("nvrtcGetProgramLog", FnGetBuf);
+            let get_ptx_size: FnGetSize = sym!("nvrtcGetPTXSize", FnGetSize);
+            let get_ptx: FnGetBuf = sym!("nvrtcGetPTX", FnGetBuf);
+            let destroy: FnDestroy = sym!("nvrtcDestroyProgram", FnDestroy);
 
-        let common_src = std::fs::read_to_string(kernels_dir.join("common.cuh"))
+            let common_src = std::fs::read_to_string(kernels_dir.join("common.cuh"))
             .expect("read kernels/common.cuh");
         let common_c = CString::new(common_src).unwrap();
         let common_name = CString::new("common.cuh").unwrap();
@@ -116,6 +124,7 @@ fn compile_with_nvrtc(
             std::fs::write(&ptx_out, &ptx_buf).expect("write .ptx");
         }
         true
+        }
     }
 }
 
@@ -150,6 +159,7 @@ fn main() {
 
     // Standard nvcc path: CUDA_PATH env var, local .toolchain/cuda13, standard Windows CUDA install, or PATH nvcc
     let local_cuda13 = manifest_dir.join(".toolchain").join("cuda13");
+    #[cfg(windows)]
     let cuda_root: Option<PathBuf> = if let Some(cp) = explicit_cuda_path {
         let p = PathBuf::from(cp);
         if p.join("bin").join("nvcc.exe").exists() { Some(p) } else { None }
@@ -169,15 +179,29 @@ fn main() {
             vers.pop()
         }).flatten()
     };
+    #[cfg(not(windows))]
+    let cuda_root: Option<PathBuf> = if let Some(cp) = explicit_cuda_path {
+        let p = PathBuf::from(cp);
+        if p.join("bin").join("nvcc").exists() { Some(p) } else { None }
+    } else if local_cuda13.join("bin").join("nvcc").exists() {
+        Some(local_cuda13)
+    } else {
+        None
+    };
+    let nvcc_exe = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
     let nvcc = cuda_root
         .as_ref()
-        .map(|r| r.join("bin").join("nvcc.exe"))
-        .unwrap_or_else(|| PathBuf::from("nvcc"));
+        .map(|r| r.join("bin").join(nvcc_exe))
+        .unwrap_or_else(|| PathBuf::from(nvcc_exe));
 
-    // Locate MSVC host compiler & Windows SDK headers for nvcc
+    // Locate MSVC host compiler & Windows SDK headers for nvcc (Windows only).
+    #[cfg(windows)]
     let mut path_entries: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
     let mut include_entries: Vec<PathBuf> = Vec::new();
 
+    #[cfg(windows)]
+    {
     if let Some(ref root) = cuda_root {
         path_entries.push(root.join("bin"));
         path_entries.push(root.join("nvvm").join("bin"));
@@ -218,24 +242,42 @@ fn main() {
             }
         }
     }
-
-    let old_path = env::var("PATH").unwrap_or_default();
-    let new_path = path_entries
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .chain(std::iter::once(old_path))
-        .collect::<Vec<_>>()
-        .join(";");
-
-    let old_inc = env::var("INCLUDE").unwrap_or_default();
-    let new_inc = include_entries
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .chain(std::iter::once(old_inc))
-        .collect::<Vec<_>>()
-        .join(";");
+    }
 
     let arch_flag = format!("-arch={cuda_arch}");
+
+    let mut cmd = Command::new(&nvcc);
+    // Pick a host compiler nvcc can find (nvcc hardcodes g++-14 on some installs).
+    #[cfg(not(windows))]
+    {
+        // nvcc hardcodes g++-14 on some installs; fall back to any available g++.
+        let has14 = std::path::Path::new("/usr/bin/g++-14").exists();
+        let candidates = ["/usr/bin/g++-14", "/usr/bin/g++-13", "/usr/bin/g++-12", "/usr/bin/g++"];
+        if let Some(c) = candidates.iter().find(|c| std::path::Path::new(c).exists()) {
+            if !has14 {
+                cmd.arg("-ccbin").arg(c);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let old_path = env::var("PATH").unwrap_or_default();
+        let new_path = path_entries
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .chain(std::iter::once(old_path))
+            .collect::<Vec<_>>()
+            .join(";");
+
+        let old_inc = env::var("INCLUDE").unwrap_or_default();
+        let new_inc = include_entries
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .chain(std::iter::once(old_inc))
+            .collect::<Vec<_>>()
+            .join(";");
+        cmd.env("PATH", &new_path).env("INCLUDE", &new_inc);
+    }
 
     for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu"] {
         let src = kernels_dir.join(cu_name);
@@ -244,9 +286,7 @@ fn main() {
         }
         let stem = cu_name.trim_end_matches(".cu");
         let ptx_out = out_dir.join(format!("{stem}.ptx"));
-        let status = Command::new(&nvcc)
-            .env("PATH", &new_path)
-            .env("INCLUDE", &new_inc)
+        let status = cmd
             .arg("-ptx")
             .arg("-allow-unsupported-compiler")
             .arg(&arch_flag)
