@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
+
+#[cfg(windows)]
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 
 use crate::cuda::{CuDevicePtr, CudaContext, PinnedBuf};
 
@@ -11,6 +14,7 @@ use crate::cuda::{CuDevicePtr, CudaContext, PinnedBuf};
 // Bypasses Windows OS page cache completely (zero RAM bloat on 16 GB laptop!)
 // Supports concurrent QD=1..8 overlapped reads (~1.98-2.08 GB/s measured!)
 // ============================================================================
+#[cfg(windows)]
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -20,6 +24,7 @@ struct Overlapped {
     h_event: *mut core::ffi::c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateFileW(
@@ -83,6 +88,74 @@ const INFINITE: u32 = 0xFFFF_FFFF;
 const SECTOR_ALIGN: usize = 4096;
 pub const MAX_QD: usize = 32;
 
+/// Read exactly `len` bytes from `fd` at `offset` into `buf` (loops on partial reads).
+#[cfg(not(windows))]
+fn pread_full(fd: std::os::fd::RawFd, buf: *mut u8, len: usize, offset: u64) -> Result<usize, String> {
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let mut done = 0usize;
+    while done < len {
+        let n = unsafe { libc::pread(fd, slice[done..].as_mut_ptr().cast(), len - done, (offset + done as u64) as libc::off_t) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("pread failed at offset {}: {e}", offset + done as u64));
+        }
+        if n == 0 {
+            return Err(format!("pread EOF at offset {} (wanted {len}, got {done})", offset + done as u64));
+        }
+        done += n as usize;
+    }
+    Ok(done)
+}
+
+// Linux host-memory allocation (replaces VirtualAlloc): page-aligned via mmap.
+#[cfg(not(windows))]
+fn linux_alloc(size: usize) -> *mut u8 {
+    let size = size.max(SECTOR_ALIGN);
+    let layout = std::alloc::Layout::from_size_align(size, SECTOR_ALIGN).unwrap();
+    unsafe { std::alloc::alloc(layout) }
+}
+
+#[cfg(not(windows))]
+fn linux_free(p: *mut u8, size: usize) {
+    if p.is_null() {
+        return;
+    }
+    let size = size.max(SECTOR_ALIGN);
+    let layout = std::alloc::Layout::from_size_align(size, SECTOR_ALIGN).unwrap();
+    unsafe { std::alloc::dealloc(p, layout) }
+}
+
+/// Allocate `size` bytes (>= SECTOR_ALIGN, SECTOR_ALIGN-aligned). Windows: VirtualAlloc.
+/// Linux: page-aligned allocator. Returns null on failure.
+#[inline]
+fn alloc_aligned(size: usize) -> *mut u8 {
+    let size = size.max(SECTOR_ALIGN);
+    #[cfg(windows)]
+    {
+        unsafe { VirtualAlloc(ptr::null_mut(), size, MEM_COMMIT_RESERVE, PAGE_READWRITE) }
+    }
+    #[cfg(not(windows))]
+    {
+        linux_alloc(size)
+    }
+}
+
+/// Free a block from `alloc_aligned`.
+#[inline]
+fn free_aligned(p: *mut u8, size: usize) {
+    if p.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        unsafe { VirtualFree(p as *mut core::ffi::c_void, 0, MEM_RELEASE) };
+    }
+    #[cfg(not(windows))]
+    {
+        linux_free(p, size)
+    }
+}
+
 pub struct DirectReadReq<'a> {
     pub file_offset: u64,
     pub dst: &'a mut [u8],
@@ -99,14 +172,21 @@ pub struct DirectReadRaw {
 }
 
 pub struct DirectNvmeReader {
+    #[cfg(windows)]
     handle: *mut core::ffi::c_void,
+    #[cfg(windows)]
+    events: [*mut core::ffi::c_void; MAX_QD],
+    #[cfg(windows)]
+    ovs: Box<[Overlapped; MAX_QD]>,
+    #[cfg(windows)]
+    pending_wait_cnt: u32,
+    #[cfg(windows)]
+    pending_wait_handles: [*mut core::ffi::c_void; MAX_QD],
+    #[cfg(not(windows))]
+    fd: std::os::fd::RawFd,
     bounce_bufs: [*mut u8; MAX_QD],
     bounce_cap: usize,
-    events: [*mut core::ffi::c_void; MAX_QD],
-    ovs: Box<[Overlapped; MAX_QD]>,
     pending_n: usize,
-    pending_wait_cnt: u32,
-    pending_wait_handles: [*mut core::ffi::c_void; MAX_QD],
     pending_meta: [(u64, usize, usize); MAX_QD], // (aligned_off, head_skip, aligned_len)
     pub total_bytes_read: u64,
 }
@@ -115,74 +195,103 @@ unsafe impl Send for DirectNvmeReader {}
 
 impl DirectNvmeReader {
     pub fn open(path: &Path, max_read_bytes: usize) -> Result<Self, String> {
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                return Err(format!(
-                    "DirectNvmeReader CreateFileW failed (err={}) for {:?}",
-                    GetLastError(),
-                    path
-                ));
+            #[cfg(windows)]
+            {
+                let wide: Vec<u16> = OsStr::new(path)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ,
+                        ptr::null_mut(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                    return Err(format!(
+                        "DirectNvmeReader CreateFileW failed (err={}) for {:?}",
+                        GetLastError(),
+                        path
+                    ));
+                }
+                let bounce_cap = if max_read_bytes == 0 {
+                    0
+                } else {
+                    ((max_read_bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN
+                };
+                let mut bounce_bufs = [ptr::null_mut(); MAX_QD];
+                let mut events = [ptr::null_mut(); MAX_QD];
+                for i in 0..MAX_QD {
+                    if bounce_cap > 0 {
+                        bounce_bufs[i] = VirtualAlloc(ptr::null_mut(), bounce_cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+                        if bounce_bufs[i].is_null() {
+                            return Err(format!("VirtualAlloc failed for NVMe bounce buffer ({bounce_cap} bytes)"));
+                        }
+                    }
+                    events[i] = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+                }
+                Ok(Self {
+                    handle,
+                    bounce_bufs,
+                    bounce_cap,
+                    events,
+                    ovs: Box::new(std::mem::zeroed()),
+                    pending_n: 0,
+                    pending_wait_cnt: 0,
+                    pending_wait_handles: [ptr::null_mut(); MAX_QD],
+                    pending_meta: [(0, 0, 0); MAX_QD],
+                    total_bytes_read: 0,
+                })
             }
-            // Lazy bounce buffers: if `max_read_bytes == 0` (zero-copy direct-into-slab mode),
-            // allocate 0 bytes up front and only allocate on-demand if `submit_wave` is ever called!
-            let bounce_cap = if max_read_bytes == 0 {
-                0
-            } else {
-                ((max_read_bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN
-            };
-            let mut bounce_bufs = [ptr::null_mut(); MAX_QD];
-            let mut events = [ptr::null_mut(); MAX_QD];
-            for i in 0..MAX_QD {
-                if bounce_cap > 0 {
-                    bounce_bufs[i] = VirtualAlloc(ptr::null_mut(), bounce_cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-                    if bounce_bufs[i].is_null() {
-                        return Err(format!("VirtualAlloc failed for NVMe bounce buffer ({bounce_cap} bytes)"));
+            #[cfg(not(windows))]
+            {
+                // Linux: open a plain fd (buffered is fine; correctness first). Async overlap is
+                // approximated by batching reads in submit_wave.
+                let file = std::fs::File::open(path)
+                    .map_err(|e| format!("DirectNvmeReader open failed for {:?}: {e}", path))?;
+                let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+                let bounce_cap = if max_read_bytes == 0 {
+                    0
+                } else {
+                    ((max_read_bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN
+                };
+                let mut bounce_bufs = [ptr::null_mut(); MAX_QD];
+                for i in 0..MAX_QD {
+                    if bounce_cap > 0 {
+                        bounce_bufs[i] = alloc_aligned(bounce_cap);
+                        if bounce_bufs[i].is_null() {
+                            return Err(format!("alloc_aligned failed for NVMe bounce buffer ({bounce_cap} bytes)"));
+                        }
                     }
                 }
-                events[i] = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+                Ok(Self {
+                    fd,
+                    bounce_bufs,
+                    bounce_cap,
+                    pending_n: 0,
+                    pending_meta: [(0, 0, 0); MAX_QD],
+                    total_bytes_read: 0,
+                })
             }
-            Ok(Self {
-                handle,
-                bounce_bufs,
-                bounce_cap,
-                events,
-                ovs: Box::new(std::mem::zeroed()),
-                pending_n: 0,
-                pending_wait_cnt: 0,
-                pending_wait_handles: [ptr::null_mut(); MAX_QD],
-                pending_meta: [(0, 0, 0); MAX_QD],
-                total_bytes_read: 0,
-            })
         }
-    }
 
     fn ensure_cap(&mut self, needed: usize) -> Result<(), String> {
         if needed <= self.bounce_cap {
             return Ok(());
         }
         let new_cap = ((needed + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
-        unsafe {
-            for i in 0..MAX_QD {
-                if !self.bounce_bufs[i].is_null() {
-                    VirtualFree(self.bounce_bufs[i] as *mut core::ffi::c_void, 0, MEM_RELEASE);
-                }
-                self.bounce_bufs[i] = VirtualAlloc(ptr::null_mut(), new_cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-                if self.bounce_bufs[i].is_null() {
-                    return Err(format!("VirtualAlloc resize failed ({new_cap} bytes)"));
-                }
+        for i in 0..MAX_QD {
+            if !self.bounce_bufs[i].is_null() {
+                free_aligned(self.bounce_bufs[i], self.bounce_cap);
+            }
+            self.bounce_bufs[i] = alloc_aligned(new_cap);
+            if self.bounce_bufs[i].is_null() {
+                return Err(format!("alloc_aligned resize failed ({new_cap} bytes)"));
             }
         }
         self.bounce_cap = new_cap;
@@ -211,36 +320,61 @@ impl DirectNvmeReader {
         }
         self.ensure_cap(max_aligned)?;
 
-        let mut wait_cnt = 0u32;
-        unsafe {
-            for b in 0..batch_n {
-                let (aligned_off, _, aligned_len) = self.pending_meta[b];
-                ResetEvent(self.events[b]);
-                self.ovs[b] = std::mem::zeroed();
-                self.ovs[b].offset = (aligned_off & 0xFFFF_FFFF) as u32;
-                self.ovs[b].offset_high = (aligned_off >> 32) as u32;
-                self.ovs[b].h_event = self.events[b];
-                let ok = ReadFile(
-                    self.handle,
-                    self.bounce_bufs[b],
-                    aligned_len as u32,
-                    ptr::null_mut(),
-                    &mut self.ovs[b],
-                );
-                if ok == 0 {
-                    let err = GetLastError();
-                    if err == ERROR_IO_PENDING {
-                        self.pending_wait_handles[wait_cnt as usize] = self.events[b];
-                        wait_cnt += 1;
-                    } else if err != ERROR_HANDLE_EOF {
-                        return Err(format!("DirectNvmeReader ReadFile failed: err={err}"));
+        #[cfg(windows)]
+        {
+            let mut wait_cnt = 0u32;
+            unsafe {
+                for b in 0..batch_n {
+                    let (aligned_off, _, aligned_len) = self.pending_meta[b];
+                    ResetEvent(self.events[b]);
+                    self.ovs[b] = std::mem::zeroed();
+                    self.ovs[b].offset = (aligned_off & 0xFFFF_FFFF) as u32;
+                    self.ovs[b].offset_high = (aligned_off >> 32) as u32;
+                    self.ovs[b].h_event = self.events[b];
+                    let ok = ReadFile(
+                        self.handle,
+                        self.bounce_bufs[b],
+                        aligned_len as u32,
+                        ptr::null_mut(),
+                        &mut self.ovs[b],
+                    );
+                    if ok == 0 {
+                        let err = GetLastError();
+                        if err == ERROR_IO_PENDING {
+                            self.pending_wait_handles[wait_cnt as usize] = self.events[b];
+                            wait_cnt += 1;
+                        } else if err != ERROR_HANDLE_EOF {
+                            return Err(format!("DirectNvmeReader ReadFile failed: err={err}"));
+                        }
                     }
                 }
             }
+            self.pending_n = batch_n;
+            self.pending_wait_cnt = wait_cnt;
+            Ok(batch_n)
         }
-        self.pending_n = batch_n;
-        self.pending_wait_cnt = wait_cnt;
-        Ok(batch_n)
+        #[cfg(not(windows))]
+        {
+            // Linux: issue blocking pread() into each bounce buffer now. Preserves the
+            // submit/finish API and offset math; overlap is handled by the caller's pipelining.
+            for b in 0..batch_n {
+                let (aligned_off, head_skip, aligned_len) = self.pending_meta[b];
+                let n = pread_full(
+                    self.fd,
+                    self.bounce_bufs[b],
+                    aligned_len,
+                    aligned_off,
+                )?;
+                if n != aligned_len {
+                    return Err(format!(
+                        "DirectNvmeReader pread short read ({n}/{aligned_len}) at offset {aligned_off}"
+                    ));
+                }
+                let _ = head_skip;
+            }
+            self.pending_n = batch_n;
+            Ok(batch_n)
+        }
     }
 
     /// Complete the in-flight wave submitted by `submit_wave` and copy into `reqs[..pending_n]`.
@@ -250,30 +384,44 @@ impl DirectNvmeReader {
             return Ok(0);
         }
         let mut total_io_bytes = 0u64;
-        unsafe {
-            if self.pending_wait_cnt > 0 {
-                WaitForMultipleObjects(
-                    self.pending_wait_cnt,
-                    self.pending_wait_handles.as_ptr(),
-                    1,
-                    INFINITE,
-                );
+        #[cfg(windows)]
+        {
+            unsafe {
+                if self.pending_wait_cnt > 0 {
+                    WaitForMultipleObjects(
+                        self.pending_wait_cnt,
+                        self.pending_wait_handles.as_ptr(),
+                        1,
+                        INFINITE,
+                    );
+                }
+                for b in 0..batch_n {
+                    let (_, head_skip, aligned_len) = self.pending_meta[b];
+                    let mut xfer = 0u32;
+                    let _ = GetOverlappedResult(self.handle, &mut self.ovs[b], &mut xfer, 1);
+                    let dst = &mut reqs[b].dst;
+                    let src_slice =
+                        std::slice::from_raw_parts(self.bounce_bufs[b].add(head_skip), dst.len());
+                    dst.copy_from_slice(src_slice);
+                    total_io_bytes += (xfer as u64).max(aligned_len as u64);
+                }
             }
+        }
+        #[cfg(not(windows))]
+        {
             for b in 0..batch_n {
-                let (_, head_skip, aligned_len) = self.pending_meta[b];
-                let mut xfer = 0u32;
-                let _ = GetOverlappedResult(self.handle, &mut self.ovs[b], &mut xfer, 1);
+                let (_, head_skip, _aligned_len) = self.pending_meta[b];
                 let dst = &mut reqs[b].dst;
-                let src_slice = std::slice::from_raw_parts(
-                    self.bounce_bufs[b].add(head_skip),
-                    dst.len(),
-                );
+                // SAFETY: bounce_bufs[b] is a valid allocation of bounce_cap bytes and
+                // head_skip + dst.len() <= aligned_len <= bounce_cap (ensured at submit).
+                let src_slice = unsafe {
+                    std::slice::from_raw_parts(self.bounce_bufs[b].add(head_skip), dst.len())
+                };
                 dst.copy_from_slice(src_slice);
-                total_io_bytes += (xfer as u64).max(aligned_len as u64);
+                total_io_bytes += dst.len() as u64;
             }
         }
         self.pending_n = 0;
-        self.pending_wait_cnt = 0;
         self.total_bytes_read += total_io_bytes;
         Ok(total_io_bytes)
     }
@@ -288,8 +436,51 @@ impl DirectNvmeReader {
         if batch_n == 0 {
             return Ok((0, skips));
         }
-        let mut wait_cnt = 0u32;
-        unsafe {
+        #[cfg(windows)]
+        {
+            let mut wait_cnt = 0u32;
+            unsafe {
+                for b in 0..batch_n {
+                    let r = reqs[b];
+                    let aligned_off = r.file_offset & !((SECTOR_ALIGN as u64) - 1);
+                    let head_skip = (r.file_offset - aligned_off) as usize;
+                    let aligned_len = ((head_skip + r.exact_len + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
+                    debug_assert!((r.raw_dst as usize) % SECTOR_ALIGN == 0, "raw_dst not 4K aligned");
+                    debug_assert!(aligned_len <= r.raw_cap, "aligned_len {} > raw_cap {}", aligned_len, r.raw_cap);
+                    skips[b] = head_skip as u16;
+                    self.pending_meta[b] = (aligned_off, head_skip, aligned_len);
+
+                    ResetEvent(self.events[b]);
+                    self.ovs[b] = std::mem::zeroed();
+                    self.ovs[b].offset = (aligned_off & 0xFFFF_FFFF) as u32;
+                    self.ovs[b].offset_high = (aligned_off >> 32) as u32;
+                    self.ovs[b].h_event = self.events[b];
+                    let ok = ReadFile(
+                        self.handle,
+                        r.raw_dst,
+                        aligned_len as u32,
+                        ptr::null_mut(),
+                        &mut self.ovs[b],
+                    );
+                    if ok == 0 {
+                        let err = GetLastError();
+                        if err == ERROR_IO_PENDING {
+                            self.pending_wait_handles[wait_cnt as usize] = self.events[b];
+                            wait_cnt += 1;
+                        } else if err != ERROR_HANDLE_EOF {
+                            return Err(format!("DirectNvmeReader direct ReadFile failed: err={err}"));
+                        }
+                    }
+                }
+            }
+            self.pending_n = batch_n;
+            self.pending_wait_cnt = wait_cnt;
+            Ok((batch_n, skips))
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux: blocking pread straight into the aligned destination slab (zero-copy
+            // from the reader's perspective; no bounce-buffer memcpy).
             for b in 0..batch_n {
                 let r = reqs[b];
                 let aligned_off = r.file_offset & !((SECTOR_ALIGN as u64) - 1);
@@ -299,33 +490,16 @@ impl DirectNvmeReader {
                 debug_assert!(aligned_len <= r.raw_cap, "aligned_len {} > raw_cap {}", aligned_len, r.raw_cap);
                 skips[b] = head_skip as u16;
                 self.pending_meta[b] = (aligned_off, head_skip, aligned_len);
-
-                ResetEvent(self.events[b]);
-                self.ovs[b] = std::mem::zeroed();
-                self.ovs[b].offset = (aligned_off & 0xFFFF_FFFF) as u32;
-                self.ovs[b].offset_high = (aligned_off >> 32) as u32;
-                self.ovs[b].h_event = self.events[b];
-                let ok = ReadFile(
-                    self.handle,
-                    r.raw_dst,
-                    aligned_len as u32,
-                    ptr::null_mut(),
-                    &mut self.ovs[b],
-                );
-                if ok == 0 {
-                    let err = GetLastError();
-                    if err == ERROR_IO_PENDING {
-                        self.pending_wait_handles[wait_cnt as usize] = self.events[b];
-                        wait_cnt += 1;
-                    } else if err != ERROR_HANDLE_EOF {
-                        return Err(format!("DirectNvmeReader direct ReadFile failed: err={err}"));
-                    }
+                let n = pread_full(self.fd, r.raw_dst, aligned_len, aligned_off)?;
+                if n != aligned_len {
+                    return Err(format!(
+                        "DirectNvmeReader direct pread short read ({n}/{aligned_len}) at offset {aligned_off}"
+                    ));
                 }
             }
+            self.pending_n = batch_n;
+            Ok((batch_n, skips))
         }
-        self.pending_n = batch_n;
-        self.pending_wait_cnt = wait_cnt;
-        Ok((batch_n, skips))
     }
 
     /// Complete the zero-copy direct wave submitted by `submit_direct_wave` (ZERO memcpy!!).
@@ -335,24 +509,33 @@ impl DirectNvmeReader {
             return Ok(0);
         }
         let mut total_io_bytes = 0u64;
-        unsafe {
-            if self.pending_wait_cnt > 0 {
-                WaitForMultipleObjects(
-                    self.pending_wait_cnt,
-                    self.pending_wait_handles.as_ptr(),
-                    1,
-                    INFINITE,
-                );
+        #[cfg(windows)]
+        {
+            unsafe {
+                if self.pending_wait_cnt > 0 {
+                    WaitForMultipleObjects(
+                        self.pending_wait_cnt,
+                        self.pending_wait_handles.as_ptr(),
+                        1,
+                        INFINITE,
+                    );
+                }
+                for b in 0..batch_n {
+                    let (_, _, aligned_len) = self.pending_meta[b];
+                    let mut xfer = 0u32;
+                    let _ = GetOverlappedResult(self.handle, &mut self.ovs[b], &mut xfer, 1);
+                    total_io_bytes += (xfer as u64).max(aligned_len as u64);
+                }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            // Data is already in place (pread'd in submit); count the bytes.
             for b in 0..batch_n {
-                let (_, _, aligned_len) = self.pending_meta[b];
-                let mut xfer = 0u32;
-                let _ = GetOverlappedResult(self.handle, &mut self.ovs[b], &mut xfer, 1);
-                total_io_bytes += (xfer as u64).max(aligned_len as u64);
+                total_io_bytes += self.pending_meta[b].2 as u64;
             }
         }
         self.pending_n = 0;
-        self.pending_wait_cnt = 0;
         self.total_bytes_read += total_io_bytes;
         Ok(total_io_bytes)
     }
@@ -402,18 +585,31 @@ impl DirectNvmeReader {
 
 impl Drop for DirectNvmeReader {
     fn drop(&mut self) {
-        unsafe {
+        #[cfg(windows)]
+        {
+            unsafe {
+                for i in 0..MAX_QD {
+                    if !self.bounce_bufs[i].is_null() {
+                        VirtualFree(self.bounce_bufs[i] as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                    }
+                    if !self.events[i].is_null() {
+                        CloseHandle(self.events[i]);
+                    }
+                }
+                if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
             for i in 0..MAX_QD {
                 if !self.bounce_bufs[i].is_null() {
-                    VirtualFree(self.bounce_bufs[i] as *mut core::ffi::c_void, 0, MEM_RELEASE);
-                }
-                if !self.events[i].is_null() {
-                    CloseHandle(self.events[i]);
+                    free_aligned(self.bounce_bufs[i], self.bounce_cap);
+                    self.bounce_bufs[i] = ptr::null_mut();
                 }
             }
-            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.handle);
-            }
+            unsafe { libc::close(self.fd) };
         }
     }
 }
@@ -503,9 +699,7 @@ impl RamExpertCache {
         let mut num_slots = max_by_budget.min(total_experts_in_model.max(16));
         let mut total_bytes = num_slots * slab_bytes;
         let slab_mem = loop {
-            let mem = unsafe {
-                VirtualAlloc(ptr::null_mut(), total_bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-            };
+            let mem = alloc_aligned(total_bytes);
             if !mem.is_null() || num_slots <= 16 {
                 break mem;
             }
@@ -866,9 +1060,7 @@ impl RamExpertCache {
 impl Drop for RamExpertCache {
     fn drop(&mut self) {
         if !self.slab_mem.is_null() {
-            unsafe {
-                VirtualFree(self.slab_mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
-            }
+            free_aligned(self.slab_mem, self.total_bytes);
             self.slab_mem = ptr::null_mut();
         }
     }
@@ -1218,12 +1410,10 @@ impl DenseNvmeArena {
             strides[i] = align_mat(max_mat_bytes[i]);
             total_bytes += strides[i];
         }
-        let mem = unsafe {
-            VirtualAlloc(ptr::null_mut(), total_bytes.max(4096), MEM_COMMIT_RESERVE, PAGE_READWRITE)
-        };
+        let mem = alloc_aligned(total_bytes.max(4096));
         if mem.is_null() {
             return Err(format!(
-                "DenseNvmeArena VirtualAlloc failed for {:.1} MiB",
+                "DenseNvmeArena alloc_aligned failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -1288,9 +1478,7 @@ impl DenseNvmeArena {
 impl Drop for DenseNvmeArena {
     fn drop(&mut self) {
         if !self.mem.is_null() {
-            unsafe {
-                VirtualFree(self.mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
-            }
+            free_aligned(self.mem, self.total_bytes);
             self.mem = ptr::null_mut();
         }
     }
@@ -1305,9 +1493,9 @@ pub struct AlignedLoadBuf {
 impl AlignedLoadBuf {
     pub fn new(bytes: usize) -> Result<Self, String> {
         let cap = ((bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
-        let ptr = unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+        let ptr = alloc_aligned(cap);
         if ptr.is_null() {
-            return Err(format!("AlignedLoadBuf VirtualAlloc failed ({cap} bytes)"));
+            return Err(format!("AlignedLoadBuf alloc_aligned failed ({cap} bytes)"));
         }
         Ok(Self { ptr, cap })
     }
@@ -1316,9 +1504,7 @@ impl AlignedLoadBuf {
 impl Drop for AlignedLoadBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            unsafe {
-                VirtualFree(self.ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
-            }
+            free_aligned(self.ptr, self.cap);
             self.ptr = ptr::null_mut();
         }
     }

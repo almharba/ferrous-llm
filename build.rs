@@ -259,26 +259,6 @@ fn main() {
             }
         }
     }
-    #[cfg(windows)]
-    {
-        let old_path = env::var("PATH").unwrap_or_default();
-        let new_path = path_entries
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .chain(std::iter::once(old_path))
-            .collect::<Vec<_>>()
-            .join(";");
-
-        let old_inc = env::var("INCLUDE").unwrap_or_default();
-        let new_inc = include_entries
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .chain(std::iter::once(old_inc))
-            .collect::<Vec<_>>()
-            .join(";");
-        cmd.env("PATH", &new_path).env("INCLUDE", &new_inc);
-    }
-
     for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu"] {
         let src = kernels_dir.join(cu_name);
         if !src.exists() {
@@ -286,6 +266,37 @@ fn main() {
         }
         let stem = cu_name.trim_end_matches(".cu");
         let ptx_out = out_dir.join(format!("{stem}.ptx"));
+        let mut cmd = Command::new(&nvcc);
+        #[cfg(not(windows))]
+        {
+            // nvcc hardcodes g++-14 on some installs; fall back to any available g++.
+            let has14 = std::path::Path::new("/usr/bin/g++-14").exists();
+            let candidates = ["/usr/bin/g++-14", "/usr/bin/g++-13", "/usr/bin/g++-12", "/usr/bin/g++"];
+            if let Some(c) = candidates.iter().find(|c| std::path::Path::new(c).exists()) {
+                if !has14 {
+                    cmd.arg("-ccbin").arg(c);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let old_path = env::var("PATH").unwrap_or_default();
+            let new_path = path_entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .chain(std::iter::once(old_path))
+                .collect::<Vec<_>>()
+                .join(";");
+
+            let old_inc = env::var("INCLUDE").unwrap_or_default();
+            let new_inc = include_entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .chain(std::iter::once(old_inc))
+                .collect::<Vec<_>>()
+                .join(";");
+            cmd.env("PATH", &new_path).env("INCLUDE", &new_inc);
+        }
         let status = cmd
             .arg("-ptx")
             .arg("-allow-unsupported-compiler")

@@ -13,6 +13,7 @@ pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
 pub type CuDevicePtr = u64;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
@@ -87,10 +88,30 @@ unsafe impl Sync for CudaApi {}
 
 impl CudaApi {
     pub fn load() -> Result<Self, String> {
-        let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const c_char) };
-        if lib.is_null() {
-            return Err("Could not load nvcuda.dll — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with a Windows NVIDIA driver installed is required.".into());
+        #[cfg(windows)]
+        {
+            let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const c_char) };
+            if lib.is_null() {
+                return Err("Could not load nvcuda.dll — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with a Windows NVIDIA driver installed is required.".into());
+            }
+            Self::from_lib(lib)
         }
+        #[cfg(not(windows))]
+        {
+            // Linux: dlopen the CUDA Driver API user library (libcuda.so.1, provided by the NVIDIA driver).
+            let lib = unsafe { libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if lib.is_null() {
+                let err = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+                return Err(format!(
+                    "Could not load libcuda.so.1 (CUDA Driver API) — an NVIDIA GPU with a Linux NVIDIA driver is required. dlerror: {err}"
+                ));
+            }
+            Self::from_lib(lib)
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_lib(lib: *mut c_void) -> Result<Self, String> {
         Ok(Self {
             cuInit: load_sym!(lib, "cuInit", _),
             cuDeviceGetCount: load_sym!(lib, "cuDeviceGetCount", _),
@@ -134,6 +155,64 @@ impl CudaApi {
             cuGraphDestroy: load_sym!(lib, "cuGraphDestroy", _),
             cuGraphExecDestroy: load_sym!(lib, "cuGraphExecDestroy", _),
             cuLaunchKernel: load_sym!(lib, "cuLaunchKernel", _),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn from_lib(lib: *mut c_void) -> Result<Self, String> {
+        macro_rules! load_sym_linux {
+            ($name:literal, $ty:ty) => {{
+                let cname = concat!($name, "\0");
+                let p = unsafe { libc::dlsym(lib, cname.as_ptr() as *const libc::c_char) };
+                if p.is_null() {
+                    return Err(format!("Failed to load CUDA symbol: {}", $name));
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
+            }};
+        }
+        Ok(Self {
+            cuInit: load_sym_linux!("cuInit", _),
+            cuDeviceGetCount: load_sym_linux!("cuDeviceGetCount", _),
+            cuDeviceGet: load_sym_linux!("cuDeviceGet", _),
+            cuDeviceGetName: load_sym_linux!("cuDeviceGetName", _),
+            cuDeviceTotalMem_v2: load_sym_linux!("cuDeviceTotalMem_v2", _),
+            cuDeviceGetAttribute: load_sym_linux!("cuDeviceGetAttribute", _),
+            cuCtxCreate_v2: load_sym_linux!("cuCtxCreate_v2", _),
+            cuCtxSetCurrent: load_sym_linux!("cuCtxSetCurrent", _),
+            cuCtxSynchronize: load_sym_linux!("cuCtxSynchronize", _),
+            cuMemGetInfo_v2: load_sym_linux!("cuMemGetInfo_v2", _),
+            cuMemAlloc_v2: load_sym_linux!("cuMemAlloc_v2", _),
+            cuMemFree_v2: load_sym_linux!("cuMemFree_v2", _),
+            cuMemAllocHost_v2: load_sym_linux!("cuMemAllocHost_v2", _),
+            cuMemHostAlloc: load_sym_linux!("cuMemHostAlloc", _),
+            cuMemHostGetDevicePointer_v2: load_sym_linux!("cuMemHostGetDevicePointer_v2", _),
+            cuMemFreeHost: load_sym_linux!("cuMemFreeHost", _),
+            cuMemcpyHtoD_v2: load_sym_linux!("cuMemcpyHtoD_v2", _),
+            cuMemcpyDtoH_v2: load_sym_linux!("cuMemcpyDtoH_v2", _),
+            cuMemcpyDtoD_v2: load_sym_linux!("cuMemcpyDtoD_v2", _),
+            cuMemcpyDtoDAsync_v2: load_sym_linux!("cuMemcpyDtoDAsync_v2", _),
+            cuMemcpyHtoDAsync_v2: load_sym_linux!("cuMemcpyHtoDAsync_v2", _),
+            cuMemcpyDtoHAsync_v2: load_sym_linux!("cuMemcpyDtoHAsync_v2", _),
+            cuMemsetD8Async: load_sym_linux!("cuMemsetD8Async", _),
+            cuStreamCreate: load_sym_linux!("cuStreamCreate", _),
+            cuStreamDestroy_v2: load_sym_linux!("cuStreamDestroy_v2", _),
+            cuStreamSynchronize: load_sym_linux!("cuStreamSynchronize", _),
+            cuStreamQuery: load_sym_linux!("cuStreamQuery", _),
+            cuEventCreate: load_sym_linux!("cuEventCreate", _),
+            cuEventDestroy_v2: load_sym_linux!("cuEventDestroy_v2", _),
+            cuEventRecord: load_sym_linux!("cuEventRecord", _),
+            cuEventSynchronize: load_sym_linux!("cuEventSynchronize", _),
+            cuEventElapsedTime: load_sym_linux!("cuEventElapsedTime", _),
+            cuModuleLoadDataEx: load_sym_linux!("cuModuleLoadDataEx", _),
+            cuModuleUnload: load_sym_linux!("cuModuleUnload", _),
+            cuModuleGetFunction: load_sym_linux!("cuModuleGetFunction", _),
+            cuStreamBeginCapture_v2: load_sym_linux!("cuStreamBeginCapture_v2", _),
+            cuStreamEndCapture: load_sym_linux!("cuStreamEndCapture", _),
+            cuGraphInstantiateWithFlags: load_sym_linux!("cuGraphInstantiateWithFlags", _),
+            cuGraphLaunch: load_sym_linux!("cuGraphLaunch", _),
+            cuGraphDestroy: load_sym_linux!("cuGraphDestroy", _),
+            cuGraphExecDestroy: load_sym_linux!("cuGraphExecDestroy", _),
+            cuLaunchKernel: load_sym_linux!("cuLaunchKernel", _),
         })
     }
 }

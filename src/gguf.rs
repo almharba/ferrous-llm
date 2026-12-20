@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::quant::GgmlType;
 
-// Raw Win32 FFI for zero-dependency memory mapping & file size
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+// Raw Win32 FFI for zero-dependency memory mapping & file size (Windows only).
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateFileW(
@@ -38,19 +41,32 @@ unsafe extern "system" {
     fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
 }
 
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+#[cfg(windows)]
 const PAGE_READONLY: u32 = 0x02;
+#[cfg(windows)]
 const FILE_MAP_READ: u32 = 0x0004;
+#[cfg(windows)]
 const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
 pub struct MmapFile {
+    #[cfg(windows)]
     file_handle: *mut core::ffi::c_void,
+    #[cfg(windows)]
     map_handle: *mut core::ffi::c_void,
+    #[cfg(windows)]
     ptr: *const u8,
+    #[cfg(windows)]
     len: usize,
+    #[cfg(not(windows))]
+    map: memmap2::Mmap,
 }
 
 // Read-only memory mapping is safe to share across threads.
@@ -59,79 +75,109 @@ unsafe impl Sync for MmapFile {}
 
 impl MmapFile {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let file_handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            );
-            if file_handle == INVALID_HANDLE_VALUE || file_handle.is_null() {
-                return Err(format!("CreateFileW failed for {:?}", path));
+        #[cfg(windows)]
+        {
+            let wide: Vec<u16> = OsStr::new(path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let file_handle = CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                );
+                if file_handle == INVALID_HANDLE_VALUE || file_handle.is_null() {
+                    return Err(format!("CreateFileW failed for {:?}", path));
+                }
+                let mut fsize: i64 = 0;
+                if GetFileSizeEx(file_handle, &mut fsize) == 0 || fsize <= 0 {
+                    CloseHandle(file_handle);
+                    return Err(format!("GetFileSizeEx failed or empty file: {:?}", path));
+                }
+                let map_handle = CreateFileMappingW(
+                    file_handle,
+                    ptr::null_mut(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    ptr::null(),
+                );
+                if map_handle.is_null() {
+                    CloseHandle(file_handle);
+                    return Err(format!("CreateFileMappingW failed for {:?}", path));
+                }
+                let ptr = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+                if ptr.is_null() {
+                    CloseHandle(map_handle);
+                    CloseHandle(file_handle);
+                    return Err(format!("MapViewOfFile failed for {:?}", path));
+                }
+                Ok(Self {
+                    file_handle,
+                    map_handle,
+                    ptr,
+                    len: fsize as usize,
+                })
             }
-            let mut fsize: i64 = 0;
-            if GetFileSizeEx(file_handle, &mut fsize) == 0 || fsize <= 0 {
-                CloseHandle(file_handle);
-                return Err(format!("GetFileSizeEx failed or empty file: {:?}", path));
-            }
-            let map_handle = CreateFileMappingW(
-                file_handle,
-                ptr::null_mut(),
-                PAGE_READONLY,
-                0,
-                0,
-                ptr::null(),
-            );
-            if map_handle.is_null() {
-                CloseHandle(file_handle);
-                return Err(format!("CreateFileMappingW failed for {:?}", path));
-            }
-            let ptr = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
-            if ptr.is_null() {
-                CloseHandle(map_handle);
-                CloseHandle(file_handle);
-                return Err(format!("MapViewOfFile failed for {:?}", path));
-            }
-            Ok(Self {
-                file_handle,
-                map_handle,
-                ptr,
-                len: fsize as usize,
-            })
+        }
+        #[cfg(not(windows))]
+        {
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("Failed to open {:?} for mmap: {e}", path))?;
+            // SAFETY: mapping a read-only file that outlives the returned Mmap via ownership.
+            let map = unsafe { memmap2::Mmap::map(&file) }
+                .map_err(|e| format!("Failed to mmap {:?}: {e}", path))?;
+            Ok(Self { map })
         }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        #[cfg(windows)]
+        {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+        #[cfg(not(windows))]
+        {
+            &self.map
+        }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        #[cfg(windows)]
+        {
+            self.len
+        }
+        #[cfg(not(windows))]
+        {
+            self.map.len()
+        }
     }
 }
 
 impl Drop for MmapFile {
     fn drop(&mut self) {
-        unsafe {
-            if !self.ptr.is_null() {
-                UnmapViewOfFile(self.ptr);
-            }
-            if !self.map_handle.is_null() {
-                CloseHandle(self.map_handle);
-            }
-            if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.file_handle);
+        #[cfg(windows)]
+        {
+            unsafe {
+                if !self.ptr.is_null() {
+                    UnmapViewOfFile(self.ptr);
+                }
+                if !self.map_handle.is_null() {
+                    CloseHandle(self.map_handle);
+                }
+                if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.file_handle);
+                }
             }
         }
+        // On Linux, memmap2 unmaps on drop.
     }
 }
 

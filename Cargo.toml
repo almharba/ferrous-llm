@@ -10,6 +10,9 @@ description = "From-scratch pure Rust (0 crates) + custom CUDA PTX + AVX-512/AVX
 # Zero ML framework dependencies, zero external crates!
 # Pure Rust std + direct Win32 FFI (kernel32.dll) + direct CUDA Driver API FFI (nvcuda.dll)
 # + custom CUDA PTX (sm_75+ forward-compatible to RTX 20xx/30xx/40xx/50xx) compiled at build time via nvcc.
+# Linux/macOS support: `libc` for dlopen/libc primitives, `memmap2` for zero-copy GGUF mapping.
+libc = "0.2"
+memmap2 = "0.9"
 
 [profile.release]
 opt-level = 3

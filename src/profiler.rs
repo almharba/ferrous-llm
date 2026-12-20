@@ -33,6 +33,7 @@ struct MemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
@@ -45,25 +46,88 @@ unsafe extern "system" {
 }
 
 pub fn get_process_ram_bytes() -> (usize, usize) {
-    unsafe {
-        let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
-        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-            (pmc.working_set_size, pmc.peak_working_set_size)
-        } else {
-            (0, 0)
+    #[cfg(windows)]
+    {
+        unsafe {
+            let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                (pmc.working_set_size, pmc.peak_working_set_size)
+            } else {
+                (0, 0)
+            }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux: read peak/current RSS from /proc/self/statm (pages -> bytes).
+        let read_statm = |field: usize| -> usize {
+            std::fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| {
+                    s.split_whitespace()
+                        .nth(field)
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .map(|pages| pages.saturating_mul(page_size()))
+                .unwrap_or(0)
+        };
+        // statm fields: size resident shared text lib data/dirty. RSS = field 1, peak = high-water in stat? 
+        // Use /proc/self/status VmRSS/VmHWM for accurate current/peak.
+        let parse_status = |key: &str| -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with(key))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .map(|kb| kb.saturating_mul(1024))
+                .unwrap_or(0)
+        };
+        (parse_status("VmRSS:"), parse_status("VmHWM:"))
     }
 }
 
+fn page_size() -> usize {
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
 pub fn get_system_ram_bytes() -> (u64, u64) {
-    unsafe {
-        let mut st = std::mem::zeroed::<MemoryStatusEx>();
-        st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if GlobalMemoryStatusEx(&mut st) != 0 {
-            (st.ull_avail_phys, st.ull_total_phys)
-        } else {
+    #[cfg(windows)]
+    {
+        unsafe {
+            let mut st = std::mem::zeroed::<MemoryStatusEx>();
+            st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut st) != 0 {
+                (st.ull_avail_phys, st.ull_total_phys)
+            } else {
+                (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux: parse MemTotal / MemAvailable from /proc/meminfo (kB -> bytes).
+        let mut total = 0u64;
+        let mut avail = 0u64;
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+                }
+            }
+        }
+        if total == 0 {
             (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+        } else {
+            if avail == 0 {
+                avail = total;
+            }
+            (avail, total)
         }
     }
 }
