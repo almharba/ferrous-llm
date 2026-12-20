@@ -24,6 +24,40 @@ __device__ __forceinline__ unsigned int __dp4a(unsigned int srcA, unsigned int s
 #include <stdint.h>
 #endif
 
+// Portable software __dp4a (int8 x int8 -> int32 accumulate) for architectures
+// without the hardware DP4A instruction (sm_60 and older, e.g. Maxwell/Pascal-pre).
+// Used when nvcc compiles the kernels for such targets; sm_61+ uses the native intrinsic.
+#if !defined(__CUDACC_RTC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+// Portable software __dp4a: 4-way signed int8 dot-product accumulate.
+// Matches the CUDA intrinsic semantics: __dp4a(a, b, c) = c + sum_{i=0..3} s8(a_i) * s8(b_i)
+// where each 32-bit word holds four signed bytes (little-endian).
+__device__ __forceinline__ int __dp4a(int srcA, int srcB, int c) {
+    unsigned int a = (unsigned int)srcA;
+    unsigned int b = (unsigned int)srcB;
+    int r = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int av = (int)(signed char)((a >> (8 * i)) & 0xFFu);
+        int bv = (int)(signed char)((b >> (8 * i)) & 0xFFu);
+        r += av * bv;
+    }
+    return r;
+}
+__device__ __forceinline__ unsigned int __dp4a(unsigned int srcA, unsigned int srcB, unsigned int c) {
+    unsigned int a = srcA;
+    unsigned int b = srcB;
+    unsigned int r = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned int av = (a >> (8 * i)) & 0xFFu;
+        unsigned int bv = (b >> (8 * i)) & 0xFFu;
+        // unsigned-byte variant: dp4a.u32.u32 treats bytes as unsigned
+        r += av * bv;
+    }
+    return r;
+}
+#endif
+
 // Zero-STL portable FP16 primitives (direct PTX cvt.f32.f16 / cvt.rn.f16.f32).
 // Avoids <cuda_fp16.h> -> MSVC <utility>/<yvals_core.h> STL version-lock failures
 // so kernels compile cleanly across CUDA 12.0–13.x and VS 2019–2026!

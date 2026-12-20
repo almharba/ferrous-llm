@@ -107,6 +107,21 @@ fn pread_full(fd: std::os::fd::RawFd, buf: *mut u8, len: usize, offset: u64) -> 
     Ok(done)
 }
 
+/// Read up to `len` bytes but never past `file_size` (tolerate 4K tail padding past EOF).
+/// Returns the bytes actually read; the caller consumes `exact_len` (<= readable) bytes.
+#[cfg(not(windows))]
+fn pread_clamp(fd: std::os::fd::RawFd, buf: *mut u8, len: usize, offset: u64, file_size: u64) -> Result<usize, String> {
+    let want = (len as u64).min(file_size.saturating_sub(offset)) as usize;
+    if want == 0 {
+        return Ok(0);
+    }
+    // zero the tail padding so any sloppy consumer sees defined bytes
+    if want < len {
+        unsafe { std::ptr::write_bytes(buf.add(want), 0, len - want) };
+    }
+    pread_full(fd, buf, want, offset)
+}
+
 // Linux host-memory allocation (replaces VirtualAlloc): page-aligned via mmap.
 #[cfg(not(windows))]
 fn linux_alloc(size: usize) -> *mut u8 {
@@ -184,6 +199,8 @@ pub struct DirectNvmeReader {
     pending_wait_handles: [*mut core::ffi::c_void; MAX_QD],
     #[cfg(not(windows))]
     fd: std::os::fd::RawFd,
+    #[cfg(not(windows))]
+    file_size: u64,
     bounce_bufs: [*mut u8; MAX_QD],
     bounce_cap: usize,
     pending_n: usize,
@@ -254,6 +271,7 @@ impl DirectNvmeReader {
                 // approximated by batching reads in submit_wave.
                 let file = std::fs::File::open(path)
                     .map_err(|e| format!("DirectNvmeReader open failed for {:?}: {e}", path))?;
+                let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
                 let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
                 let bounce_cap = if max_read_bytes == 0 {
                     0
@@ -271,6 +289,7 @@ impl DirectNvmeReader {
                 }
                 Ok(Self {
                     fd,
+                    file_size,
                     bounce_bufs,
                     bounce_cap,
                     pending_n: 0,
@@ -359,18 +378,18 @@ impl DirectNvmeReader {
             // submit/finish API and offset math; overlap is handled by the caller's pipelining.
             for b in 0..batch_n {
                 let (aligned_off, head_skip, aligned_len) = self.pending_meta[b];
-                let n = pread_full(
+                let n = pread_clamp(
                     self.fd,
                     self.bounce_bufs[b],
                     aligned_len,
                     aligned_off,
+                    self.file_size,
                 )?;
-                if n != aligned_len {
+                if n < head_skip + reqs[b].dst.len() {
                     return Err(format!(
                         "DirectNvmeReader pread short read ({n}/{aligned_len}) at offset {aligned_off}"
                     ));
                 }
-                let _ = head_skip;
             }
             self.pending_n = batch_n;
             Ok(batch_n)
@@ -490,10 +509,12 @@ impl DirectNvmeReader {
                 debug_assert!(aligned_len <= r.raw_cap, "aligned_len {} > raw_cap {}", aligned_len, r.raw_cap);
                 skips[b] = head_skip as u16;
                 self.pending_meta[b] = (aligned_off, head_skip, aligned_len);
-                let n = pread_full(self.fd, r.raw_dst, aligned_len, aligned_off)?;
-                if n != aligned_len {
+                // Clamp to EOF: the 4K-aligned range can extend past the last tensor into padding.
+                let n = pread_clamp(self.fd, r.raw_dst, aligned_len, aligned_off, self.file_size)?;
+                if n < r.exact_len {
                     return Err(format!(
-                        "DirectNvmeReader direct pread short read ({n}/{aligned_len}) at offset {aligned_off}"
+                        "DirectNvmeReader direct pread short read ({n}/{aligned_len}, exact {}) at offset {aligned_off}",
+                        r.exact_len
                     ));
                 }
             }
