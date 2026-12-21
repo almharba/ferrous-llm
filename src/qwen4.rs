@@ -482,7 +482,8 @@ struct Qwen4Scratch {
     h_moe_delta_flag: MappedPinnedBuf, // [1] u32
     h_sync_flag: MappedPinnedBuf,      // [1] u32
     h_sync_target: MappedPinnedBuf,    // [1] u32
-    h_moe_ctrl: [MappedPinnedBuf; 2],  // ping-pong MoeIndirectCtrl for graphed GPU MoE!
+    h_moe_ctrl: [MappedPinnedBuf; 2],  // ping-pong host staging for MoeIndirectCtrl
+    moe_ctrl_dev: GpuBuf,              // device-resident MoeIndirectCtrl (avoid PCIe reads per block!)
     h_logits: PinnedBuf,        // [B, 248320]
     h_argmax: PinnedBuf,        // [B] i32
     h_argmax_prob: PinnedBuf,   // [B] f32
@@ -502,6 +503,7 @@ impl Qwen4Scratch {
             std::ptr::write_volatile(h_sync_target.ptr as *mut u32, 0);
         }
         let ctrl_sz = std::mem::size_of::<MoeIndirectCtrl>().max(64);
+        let moe_ctrl_dev = GpuBuf::alloc(ctx, 2 * ctrl_sz)?;
         Ok(Self {
             max_batch: b,
             res_hc: GpuBuf::alloc(ctx, b * cfg.hc_mult * cfg.dim * 4)?,
@@ -558,6 +560,7 @@ impl Qwen4Scratch {
                 MappedPinnedBuf::alloc(ctx, ctrl_sz)?,
                 MappedPinnedBuf::alloc(ctx, ctrl_sz)?,
             ],
+            moe_ctrl_dev,
             h_logits: PinnedBuf::alloc(ctx, b * cfg.vocab_size * 4)?,
             h_argmax: PinnedBuf::alloc(ctx, b * 4)?,
             h_argmax_prob: PinnedBuf::alloc(ctx, b * 4)?,
@@ -593,6 +596,7 @@ impl Qwen4Scratch {
         self.h_sync_target.free_with(ctx);
         self.h_moe_ctrl[0].free_with(ctx);
         self.h_moe_ctrl[1].free_with(ctx);
+        self.moe_ctrl_dev.free_with(ctx);
     }
 }
 
@@ -1349,7 +1353,8 @@ impl Qwen4Model {
         let stream = self.cuda.compute_stream;
         let dim = self.cfg.dim as i32;
         let effn = self.cfg.expert_ffn_dim as i32;
-        let ctrl_dev = self.scratch.h_moe_ctrl[slot].dev_ptr;
+        let ctrl_sz = std::mem::size_of::<MoeIndirectCtrl>().max(64);
+        let ctrl_dev = self.scratch.moe_ctrl_dev.ptr + (slot * ctrl_sz) as u64;
         self.cuda.sync_stream(stream)?;
         self.cuda.stream_begin_capture(stream)?;
         let ok1 = self.kernels.moe_indirect_gate_up(
@@ -1792,6 +1797,9 @@ impl Qwen4Model {
                         std::ptr::write_volatile(self.scratch.h_moe_ctrl[slot].ptr as *mut MoeIndirectCtrl, ctrl);
                     }
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    let ctrl_sz = std::mem::size_of::<MoeIndirectCtrl>().max(64);
+                    let ctrl_dev = self.scratch.moe_ctrl_dev.ptr + (slot * ctrl_sz) as u64;
+                    self.cuda.h2d_async(ctrl_dev, self.scratch.h_moe_ctrl[slot].ptr, std::mem::size_of::<MoeIndirectCtrl>(), stream)?;
                     self.cuda.graph_launch(exec, stream)?;
                     off = end;
                 }
@@ -2144,8 +2152,23 @@ impl Qwen4Model {
         if self.cfg.ple_layer == Some(il) {
             if let Some(ref pw) = self.ple_weights {
                 self.cuda.h2d_async(self.scratch.ple_emb.ptr, self.scratch.h_ple_emb.ptr, b_cnt * dim * 4, stream)?;
-                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
+                // PLE key/value may be FP16/BF16/F32 or quantized (e.g. Q8_0 in this unsloth quant).
+                // Quantized gemv kernels read the pre-quantized Q8_1 activation pointer; if the
+                // weights are quantized we must quantize ple_emb first (passing x_q8_1=0 would
+                // dereference a null device pointer -> CUDA error 700).
+                let ple_needs_q8 = !matches!(pw.key.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+                    || !matches!(pw.value.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+                let ple_q8_ptr = if ple_needs_q8 {
+                    self.kernels.quantize_q8_1(
+                        &self.cuda, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr,
+                        dim as i32, b_i32, stream,
+                    )?;
+                    self.scratch.cur_q8.ptr
+                } else {
+                    0
+                };
+                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, ple_q8_ptr, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, ple_q8_ptr, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
                 self.kernels.q4_ple_gate_norm(
                     &self.cuda, self.scratch.ple_key_out.ptr, self.scratch.res_hc.ptr, self.scratch.ple_val_out.ptr,
                     pw.norm_key.ptr, pw.norm_query.ptr, pw.norm_conv.ptr,
@@ -2343,6 +2366,7 @@ impl Qwen4Model {
             }
 
             let t_tr = Instant::now();
+            let layer_timing = is_decode && std::env::var_os("FERROUS_LAYER_TIMING").is_some();
             let include_shadow = use_graphs && self.shadow_prefetch_en && il + 1 < self.cfg.n_layers;
             if use_graphs {
                 let gkey = (il, b_cnt, commit);
@@ -2368,8 +2392,13 @@ impl Qwen4Model {
                 stats.pcie_bytes_xfer += (b_cnt * (self.cfg.n_experts + dim) * 4 + extra_sh) as u64;
             }
 
+            let trunk_ms = dur_s(t_tr.elapsed()) * 1000.0;
             // 2F. 3-Tier Sparse MoE (accumulates directly into `blk_out` on top of gated shared expert!)
+            let t_moe = Instant::now();
             let has_any_cpu = self.execute_trunk_moe_layer(il, b_cnt, is_decode, use_graphs, stats)?;
+            if layer_timing {
+                eprintln!("[layer {:2}] trunk_wait={:6.2}ms moe={:6.2}ms cpu={}", il, trunk_ms, dur_s(t_moe.elapsed())*1000.0, has_any_cpu as u8);
+            }
 
             // 2G. Graphed decode: ONLY set zero-copy flag (post_ffn is FUSED into next layer's trunk_graph / head_graph = 0 WDDM launches!)
             if use_graphs {

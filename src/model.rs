@@ -216,6 +216,7 @@ pub struct ScratchBuffers {
     pub h_sync_flag: MappedPinnedBuf,
     pub h_sync_target: MappedPinnedBuf,
     pub h_moe_ctrl: [MappedPinnedBuf; 2],
+    pub moe_ctrl_dev: GpuBuf, // device-resident MoeIndirectCtrl (avoid PCIe reads from every block!)
     pub h_router: PinnedBuf,
     pub h_shadow_router: PinnedBuf,
     pub h_logits: PinnedBuf,
@@ -693,6 +694,7 @@ impl LlmModel {
                 MappedPinnedBuf::alloc(&cuda, std::mem::size_of::<MoeIndirectCtrl>().max(64))?,
                 MappedPinnedBuf::alloc(&cuda, std::mem::size_of::<MoeIndirectCtrl>().max(64))?,
             ],
+            moe_ctrl_dev: GpuBuf::alloc(&cuda, 2 * std::mem::size_of::<MoeIndirectCtrl>().max(64))?,
             h_router: PinnedBuf::alloc(&cuda, max_batch * cfg.n_experts.max(1) * 4)?,
             h_shadow_router: PinnedBuf::alloc(&cuda, cfg.n_experts.max(1) * 4)?,
             h_logits: PinnedBuf::alloc(&cuda, max_batch * cfg.vocab_size * 4)?,
@@ -1669,7 +1671,7 @@ impl LlmModel {
         let stream = self.cuda.compute_stream;
         let dim = self.cfg.dim as i32;
         let effn = self.cfg.expert_ffn_dim as i32;
-        let ctrl_dev = self.scratch.h_moe_ctrl[slot].dev_ptr;
+        let ctrl_dev = self.scratch.moe_ctrl_dev.ptr + (slot * std::mem::size_of::<MoeIndirectCtrl>().max(64)) as u64;
         self.cuda.sync_stream(stream)?;
         self.cuda.stream_begin_capture(stream)?;
         let ok1 = self.kernels.moe_indirect_gate_up(
@@ -2594,11 +2596,16 @@ impl LlmModel {
                     let target = self.arm_sync_flag();
                     self.cuda.graph_launch(exec, stream)?;
                     self.wait_sync_flag(target, stream)?;
-                    stats.t_gpu_trunk_s += dur_s(t_tr.elapsed());
+                    let trunk_ms = dur_s(t_tr.elapsed()) * 1000.0;
+                    stats.t_gpu_trunk_s += trunk_ms / 1000.0;
                     stats.pcie_bytes_xfer += (b_cnt * (self.cfg.n_experts + dim) * 4) as u64;
                     let next_is_graphed = (l + 1 == n_layers)
                         || matches!(&self.layers[l + 1], LayerStorage::Gpu(gn) if gn.is_moe);
+                    let t_moe = Instant::now();
                     self.execute_moe_layer(l, b_cnt, is_decode, true, next_is_graphed, stats)?;
+                    if is_decode && std::env::var_os("FERROUS_LAYER_TIMING").is_some() {
+                        eprintln!("[layer {:2}] trunk_wait={:6.2}ms moe={:6.2}ms", l, trunk_ms, dur_s(t_moe.elapsed()) * 1000.0);
+                    }
                 } else {
                     let t_tr = Instant::now();
                     self.launch_gpu_layer_trunk(l, b_cnt, start_pos, 0, false, false)?;
@@ -2762,6 +2769,14 @@ impl LlmModel {
         let n_exp = self.cfg.n_experts;
         let top_k = self.cfg.n_experts_used;
         let stream = self.cuda.compute_stream;
+        let t_h = Instant::now();
+        let timing = is_decode && std::env::var_os("FERROUS_LAYER_TIMING").is_some();
+        let sync_moe = is_decode && std::env::var_os("FERROUS_SYNC_MOE").is_some();
+        let mut t_route = 0.0f64;
+        let mut t_lookup = 0.0f64;
+        let mut t_gpu_launch = 0.0f64;
+        let mut t_gpu_sync = 0.0f64;
+        let mut n_gpu_jobs_dbg = 0usize;
 
         // 1. Top-K Expert Routing & Unique Expert Grouping across all B tokens
         let mut expert_routes: HashMap<usize, Vec<(usize, f32)>> = HashMap::with_capacity(top_k * b_cnt);
@@ -2841,6 +2856,9 @@ impl LlmModel {
             }
         }
 
+        let t_after_route = Instant::now();
+        t_route = dur_s(t_after_route.duration_since(t_h));
+
         // If an async VRAM->RAM demotion from an earlier layer belongs to THIS layer, commit it before lookup!
         if matches!(self.pending_demote, Some((_, ek, _)) if ek.layer as usize == l) {
             self.flush_pending_demote()?;
@@ -2905,6 +2923,9 @@ impl LlmModel {
             }
         }
 
+        let t_after_lookup = Instant::now();
+        t_lookup = dur_s(t_after_lookup.duration_since(t_after_route));
+
         // 4. LAUNCH TIER 0 VRAM HOT EXPERTS ON GPU IMMEDIATELY (ASYNC ON COMPUTE STREAM!)
         // Batched Multi-Expert Kernels collapse 34 WDDM launches/layer -> ONLY 3 LAUNCHES/LAYER!
         // While GPU crunches VRAM experts at 187 GB/s, CPU simultaneously fetches Tier 2 NVMe
@@ -2966,7 +2987,17 @@ impl LlmModel {
                             std::ptr::write_volatile(self.scratch.h_moe_ctrl[slot].ptr as *mut MoeIndirectCtrl, ctrl);
                         }
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                        let ctrl_dev = self.scratch.moe_ctrl_dev.ptr + (slot * std::mem::size_of::<MoeIndirectCtrl>().max(64)) as u64;
+                        self.cuda.h2d_async(ctrl_dev, self.scratch.h_moe_ctrl[slot].ptr, std::mem::size_of::<MoeIndirectCtrl>(), stream)?;
+                        let t_l = Instant::now();
                         self.cuda.graph_launch(exec, stream)?;
+                        t_gpu_launch += dur_s(t_l.elapsed());
+                        n_gpu_jobs_dbg += chunk.len();
+                        if sync_moe {
+                            let t_s = Instant::now();
+                            self.cuda.sync_stream(stream)?;
+                            t_gpu_sync += dur_s(t_s.elapsed());
+                        }
                     }
                 } else {
                     for chunk in flat.chunks(max_chunk) {
@@ -3352,6 +3383,14 @@ impl LlmModel {
             if is_decode && promoted_this_layer > 0 {
                 stats.t_vram_promote_s += dur_s(t_prom.elapsed());
             }
+        }
+
+        if timing {
+            eprintln!(
+                "[moe {:2}] route={:.3} lookup={:.3} launch={:.3} sync={:.3} jobs={} total={:.3}",
+                l, t_route * 1e3, t_lookup * 1e3, t_gpu_launch * 1e3, t_gpu_sync * 1e3,
+                n_gpu_jobs_dbg, dur_s(t_h.elapsed()) * 1e3
+            );
         }
 
         Ok(())

@@ -1484,6 +1484,9 @@ impl GpuKernels {
         blocks: u32,
         stream: CuStream,
     ) -> Result<(), String> {
+        if std::env::var_os("FERROUS_DISABLE_P0").is_some() {
+            return Ok(());
+        }
         let mut p_s = sink;
         let mut p_i = iters;
         let mut args: [*mut c_void; 2] = [

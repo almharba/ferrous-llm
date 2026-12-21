@@ -13,6 +13,21 @@ pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
 pub type CuDevicePtr = u64;
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+static FN_NAMES: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+fn fn_names() -> &'static Mutex<HashMap<usize, String>> {
+    FN_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn fn_name_of(func: CuFunction) -> String {
+    fn_names()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(func as usize)).cloned())
+        .unwrap_or_else(|| format!("{func:p}"))
+}
+
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -482,6 +497,9 @@ impl CudaContext {
                 &format!("cuModuleGetFunction({name})"),
             )?;
         }
+        if let Ok(mut m) = fn_names().lock() {
+            m.insert(f as usize, name.to_string());
+        }
         Ok(f)
     }
 
@@ -495,19 +513,28 @@ impl CudaContext {
         stream: CuStream,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
+        let trace = std::env::var_os("FERROUS_TRACE_LAUNCH").is_some();
+        if trace {
+            let nm = fn_name_of(func);
+            eprintln!("[launch] {nm} grid=({},{},{}) block=({},{},{})", grid.0, grid.1, grid.2, block.0, block.1, block.2);
+        }
         unsafe {
-            cu_check(
-                (self.api.cuLaunchKernel)(
-                    func,
-                    grid.0, grid.1, grid.2,
-                    block.0, block.1, block.2,
-                    shared_mem,
-                    stream,
-                    args.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel",
-            )
+            let rc = (self.api.cuLaunchKernel)(
+                func,
+                grid.0, grid.1, grid.2,
+                block.0, block.1, block.2,
+                shared_mem,
+                stream,
+                args.as_mut_ptr(),
+                ptr::null_mut(),
+            );
+            cu_check(rc, "cuLaunchKernel").map_err(|e| {
+                if trace {
+                    format!("{e} [kernel {} grid=({},{},{})]", fn_name_of(func), grid.0, grid.1, grid.2)
+                } else {
+                    e
+                }
+            })
         }
     }
 
